@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import time
@@ -103,8 +104,13 @@ def parse_device_page(url: str) -> dict:
     }
 
 
-def run_full_crawl(out_dir: Path, max_workers: int = 3, device_limit: int | None = None) -> dict:
-    """Crawl sitemap, all brand pages, and device pages on findmyrom.com."""
+def run_full_crawl(
+    out_dir: Path,
+    max_workers: int = 3,
+    device_limit: int | None = None,
+    brands: list[str] | None = None,
+) -> dict:
+    """Crawl sitemap, all brand pages, and device pages (optionally filtered by brand) on findmyrom.com."""
     out_dir.mkdir(parents=True, exist_ok=True)
     sm_text = fetch_raw(urljoin(BASE_URL, "sitemap.xml"), timeout=30).decode("utf-8", "ignore")
     locs = re.findall(r"<loc>(.*?)</loc>", sm_text)
@@ -113,10 +119,26 @@ def run_full_crawl(out_dir: Path, max_workers: int = 3, device_limit: int | None
     device_urls = sorted({u for u in locs if "/devices/" in u and "/firmware/" not in u})
     sitemap_firmware_urls = sorted({u for u in locs if "/firmware/" in u})
 
-    brands_data = [parse_brand_page(u) for u in brand_urls]
-    (out_dir / "findmyrom_brands.json").write_text(json.dumps(brands_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    brands_cache = out_dir / "findmyrom_brands.json"
+    if brands_cache.exists():
+        brands_data = json.loads(brands_cache.read_text(encoding="utf-8"))
+    else:
+        brands_data = [parse_brand_page(u) for u in brand_urls]
+        brands_cache.write_text(json.dumps(brands_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    targets = device_urls[:device_limit] if device_limit else device_urls
+    if brands:
+        wanted = {b.lower() for b in brands}
+        targets = sorted({
+            d["url"]
+            for b in brands_data
+            if b["brand"].lower() in wanted
+            for d in b["devices"]
+        })
+    else:
+        targets = device_urls
+
+    if device_limit:
+        targets = targets[:device_limit]
     jsonl_path = out_dir / "findmyrom_devices.jsonl"
     done_urls: set[str] = set()
     devices: list[dict] = []
@@ -138,11 +160,10 @@ def run_full_crawl(out_dir: Path, max_workers: int = 3, device_limit: int | None
                 rec = fut.result()
                 devices.append(rec)
                 jf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                if idx % 50 == 0:
-                    jf.flush()
+                jf.flush()
             except Exception as exc:
                 errors.append({"url": u, "error": str(exc)})
-            if idx % 100 == 0:
+            if idx % 50 == 0:
                 print(f"[findmyrom] {idx}/{len(remaining)} devices done, errors={len(errors)}")
 
     devices.sort(key=lambda d: d["codename"])
@@ -165,4 +186,9 @@ def run_full_crawl(out_dir: Path, max_workers: int = 3, device_limit: int | None
 
 
 if __name__ == "__main__":
-    print(json.dumps(run_full_crawl(Path("data/findmyrom")), ensure_ascii=False, indent=2))
+    parser = argparse.ArgumentParser(description="Crawl findmyrom.com devices and firmware links.")
+    parser.add_argument("--brands", nargs="*", help="Filter by brand slugs, e.g. oppo realme oneplus")
+    parser.add_argument("--workers", type=int, default=3, help="Concurrent worker count")
+    parser.add_argument("--limit", type=int, default=None, help="Optional device cap")
+    args = parser.parse_args()
+    print(json.dumps(run_full_crawl(Path("data/findmyrom"), max_workers=args.workers, device_limit=args.limit, brands=args.brands), ensure_ascii=False, indent=2))
